@@ -210,7 +210,7 @@ final class PipelineTelemetry: @unchecked Sendable {
     private var totals: [String: UInt64] = [:]
     #if DEBUG
     private var recordingArchive: DiagnosticRecordingArchive?
-    private(set) var lastRecordingArchive: DiagnosticRecordingArchive?
+    private var latestRecordingArchive: DiagnosticRecordingArchive?
     #endif
     #if canImport(os)
     private let signposter = OSSignposter(subsystem: "RepsCounter", category: "PosePipeline")
@@ -494,16 +494,22 @@ struct DiagnosticArchiveStatus: Codable, Sendable {
 
 #if DEBUG
 extension PipelineTelemetry {
+    var lastRecordingArchive: DiagnosticRecordingArchive? {
+        lock.lock()
+        defer { lock.unlock() }
+        return latestRecordingArchive
+    }
+
     private func archiveForExport() -> (Bool, DiagnosticRecordingArchive?) {
         lock.lock()
         defer { lock.unlock() }
-        return (recordingArchive != nil, lastRecordingArchive)
+        return (recordingArchive != nil, latestRecordingArchive)
     }
 
     func beginRecording(at recClock: Double, initialState: PoseReplayInitialState?, hostBracket: (Double, Double)? = nil) -> DiagnosticRecordingMetadata? {
         lock.lock()
         defer { lock.unlock() }
-        guard recordingArchive == nil, lastRecordingArchive?.isClosed ?? true else { return nil }
+        guard recordingArchive == nil, latestRecordingArchive?.isClosed ?? true else { return nil }
         let build = CameraQualitySelection.build
         let metadata = DiagnosticRecordingMetadata(recordingID: UUID(), traceID: traceID,
             recClockStartSeconds: recClock, hostStartSeconds: Self.hostNow(),
@@ -514,7 +520,7 @@ extension PipelineTelemetry {
             provenanceVersion: 2, buildAudit: CameraQualitySelection.buildAudit)
         let archive = DiagnosticRecordingArchive(metadata: metadata, initialState: initialState)
         recordingArchive = archive
-        lastRecordingArchive = archive
+        latestRecordingArchive = archive
         _ = append(.recordingStart, frame: nil, since: nil, reason: nil,
                    replayControlSeconds: 0, decision: { nil })
         return metadata
@@ -551,18 +557,56 @@ final class DiagnosticRecordingArchive: @unchecked Sendable {
     }
     private struct ReplayItem: @unchecked Sendable { let event: PoseReplayEvent }
     private struct InitialStateItem: @unchecked Sendable { let value: PoseReplayInitialState? }
+
+    private struct ArchiveFile {
+        let handle: FileHandle
+        var endOfEvents: UInt64
+        var needsRepair = false
+
+        init(url: URL, header: String) throws {
+            let data = Data(header.utf8)
+            try data.write(to: url, options: .withoutOverwriting)
+            handle = try FileHandle(forWritingTo: url)
+            endOfEvents = try handle.seekToEnd()
+        }
+
+        mutating func append(_ data: Data, using write: (FileHandle, Data) throws -> Void) throws {
+            if needsRepair { try restoreEventBoundary() }
+            needsRepair = true
+            try write(handle, data)
+            endOfEvents += UInt64(data.count)
+            needsRepair = false
+        }
+
+        mutating func seal(_ data: Data, using write: (FileHandle, Data) throws -> Void) throws {
+            if needsRepair { try restoreEventBoundary() }
+            needsRepair = true
+            try write(handle, data)
+            try handle.synchronize()
+        }
+
+        private mutating func restoreEventBoundary() throws {
+            try handle.truncate(atOffset: endOfEvents)
+            try handle.seek(toOffset: endOfEvents)
+            needsRepair = false
+        }
+    }
+
     let metadata: DiagnosticRecordingMetadata
     let pipelineURL, replayURL: URL
     private let queue: DispatchQueue
-    private let slots: DispatchSemaphore
+    private let pendingLimit: Int
     private let stateLock = NSLock()
     private let maximumBytes: Int
+    private let writeData: @Sendable (FileHandle, Data) throws -> Void
+    private var pending = 0
     private var failure: String?
     private var rejected = 0
     private var closing = false
     private var closeCompleted = false
     private var result: Result?
-    private var pipeline, replay: FileHandle?
+    private var finalizationError: String?
+    private var pipeline, replay: ArchiveFile?
     private var pipelineCount = 0
     private var replayCount = 0
     private var bytes = 0
@@ -571,12 +615,14 @@ final class DiagnosticRecordingArchive: @unchecked Sendable {
     init(metadata: DiagnosticRecordingMetadata, initialState: PoseReplayInitialState?,
          pendingLimit: Int = 256, maximumBytes: Int = Int.max,
          directory: URL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first ?? FileManager.default.temporaryDirectory,
-         queue: DispatchQueue = DispatchQueue(label: "repscounter.diagnostic.archive", qos: .utility)) {
+         queue: DispatchQueue = DispatchQueue(label: "repscounter.diagnostic.archive", qos: .utility),
+         writeData: @escaping @Sendable (FileHandle, Data) throws -> Void = { try $0.write(contentsOf: $1) }) {
         precondition(pendingLimit > 0 && maximumBytes > 0)
         self.metadata = metadata
         self.queue = queue
-        self.slots = DispatchSemaphore(value: pendingLimit)
+        self.pendingLimit = pendingLimit
         self.maximumBytes = maximumBytes
+        self.writeData = writeData
         pipelineURL = directory.appendingPathComponent("RepsCounter-Pipeline-\(metadata.recordingID).json")
         replayURL = directory.appendingPathComponent("RepsCounter-PoseReplay-\(metadata.recordingID).json")
         let initial = InitialStateItem(value: initialState)
@@ -587,75 +633,105 @@ final class DiagnosticRecordingArchive: @unchecked Sendable {
                 let stateData = try initial.value.map { try encoder.encode($0) }
                 let meta = String(decoding: try encoder.encode(metadata), as: UTF8.self)
                 let header = "{\"traceVersion\":4,\"traceID\":\"\(metadata.traceID)\",\"recording\":\(meta),\"capacity\":0,\"overwritten\":0,\"events\":["
-                try Data(header.utf8).write(to: pipelineURL, options: .withoutOverwriting)
-                pipeline = try FileHandle(forWritingTo: pipelineURL)
-                try pipeline?.seekToEnd()
+                pipeline = try ArchiveFile(url: pipelineURL, header: header)
                 let state = stateData.map { String(decoding: $0, as: UTF8.self) } ?? "null"
                 let replayHeader = "{\"schemaVersion\":\(initial.value == nil ? 1 : 2),\"pipelineTraceID\":\"\(metadata.traceID)\",\"recording\":\(meta),\"annotations\":[],\"initialState\":\(state),\"events\":["
-                try Data(replayHeader.utf8).write(to: replayURL, options: .withoutOverwriting)
-                replay = try FileHandle(forWritingTo: replayURL)
-                try replay?.seekToEnd()
-            } catch { fail("open: \(error)") }
+                replay = try ArchiveFile(url: replayURL, header: replayHeader)
+            } catch { saveOpenFailure("open: \(error)") }
         }
     }
 
-    func invalidate(_ message: String) { fail(message) }
-
-    private func fail(_ message: String) {
-        stateLock.lock()
-        if failure == nil { failure = message }
-        stateLock.unlock()
+    deinit {
+        let pipelineHandle = pipeline?.handle
+        let replayHandle = replay?.handle
+        if pipelineHandle != nil || replayHandle != nil {
+            queue.async {
+                try? pipelineHandle?.close()
+                try? replayHandle?.close()
+            }
+        }
     }
 
-    private func enqueue(_ operation: @escaping @Sendable () throws -> Void) {
+    func invalidate(_ message: String) {
         stateLock.lock()
-        guard !closing, failure == nil else { rejected += 1; stateLock.unlock(); return }
-        guard slots.wait(timeout: .now()) == .success else {
+        defer { stateLock.unlock() }
+        if !closing, failure == nil { failure = message }
+    }
+
+    private func saveOpenFailure(_ message: String) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        if failure == nil { failure = message }
+    }
+
+    @discardableResult
+    private func enqueue(_ operation: @escaping @Sendable () throws -> Void) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard !closing else { return false }
+        guard failure == nil else {
+            rejected += 1
+            return false
+        }
+        guard pending < pendingLimit else {
             rejected += 1
             failure = "pending queue capacity exceeded"
-            stateLock.unlock()
-            return
+            return false
         }
-        stateLock.unlock()
+        pending += 1
         queue.async { [self] in
-            defer { slots.signal() }
-            do { try operation() } catch { fail("write: \(error)") }
+            var writeFailure: String?
+            do { try operation() } catch { writeFailure = "write: \(error)" }
+            stateLock.lock()
+            pending -= 1
+            if failure == nil { failure = writeFailure }
+            stateLock.unlock()
         }
+        return true
     }
 
-    private func write(_ data: Data, to handle: FileHandle?, hasPrevious: Bool) throws {
-        guard let handle else { throw CocoaError(.fileWriteUnknown) }
-        guard bytes + data.count <= maximumBytes else { throw CocoaError(.fileWriteOutOfSpace) }
-        if hasPrevious { try handle.write(contentsOf: Data(",".utf8)) }
-        try handle.write(contentsOf: data)
-        bytes += data.count + 1
+    private func eventData(_ data: Data, hasPrevious: Bool) throws -> Data {
+        guard data.count <= maximumBytes - bytes else { throw CocoaError(.fileWriteOutOfSpace) }
+        guard hasPrevious else { return data }
+        var prefixed = Data(",".utf8)
+        prefixed.append(data)
+        return prefixed
     }
 
     func append(_ event: PipelineTelemetry.Event) {
         guard event.recordingID == nil || event.recordingID == metadata.recordingID else {
-            fail("mismatched pipeline recording identity")
+            invalidate("mismatched pipeline recording identity")
             return
         }
         var event = event
         event.recordingID = metadata.recordingID
         let stored = event
         enqueue { [self] in
-            try write(JSONEncoder().encode(stored), to: pipeline, hasPrevious: pipelineCount > 0)
+            guard pipeline != nil else { throw CocoaError(.fileWriteUnknown) }
+            let encoded = try JSONEncoder().encode(stored)
+            let data = try eventData(encoded, hasPrevious: pipelineCount > 0)
+            try pipeline?.append(data, using: writeData)
+            bytes += encoded.count + 1
             pipelineCount += 1
             totals[stored.metricName, default: 0] += 1
         }
     }
 
-    func appendReplay(_ event: PoseReplayEvent) {
+    @discardableResult
+    func appendReplay(_ event: PoseReplayEvent) -> Bool {
         guard event.recordingID == nil || event.recordingID == metadata.recordingID else {
-            fail("mismatched Replay recording identity")
-            return
+            invalidate("mismatched Replay recording identity")
+            return false
         }
         var event = event
         event.recordingID = metadata.recordingID
         let item = ReplayItem(event: event)
-        enqueue { [self] in
-            try write(JSONEncoder().encode(item.event), to: replay, hasPrevious: replayCount > 0)
+        return enqueue { [self] in
+            guard replay != nil else { throw CocoaError(.fileWriteUnknown) }
+            let encoded = try JSONEncoder().encode(item.event)
+            let data = try eventData(encoded, hasPrevious: replayCount > 0)
+            try replay?.append(data, using: writeData)
+            bytes += encoded.count + 1
             replayCount += 1
         }
     }
@@ -668,48 +744,85 @@ final class DiagnosticRecordingArchive: @unchecked Sendable {
 
     func close(at host: Double) {
         stateLock.lock()
-        guard !closing else { stateLock.unlock(); return }
+        defer { stateLock.unlock() }
+        guard !closing else { return }
         closing = true
+        queue.async { [self] in finalize(at: host) }
+    }
+
+    private func archiveStatus(at host: Double, rejected: Int, error: String?) -> DiagnosticArchiveStatus {
+        DiagnosticArchiveStatus(complete: error == nil && rejected == 0,
+            writtenPipelineEvents: pipelineCount, writtenReplayEvents: replayCount,
+            rejectedEvents: rejected, error: error, stoppedHostSeconds: host)
+    }
+
+    private func sealFiles(with status: DiagnosticArchiveStatus) throws {
+        let encoder = JSONEncoder()
+        let tail = String(decoding: try encoder.encode(status), as: UTF8.self)
+        let counts = String(decoding: try encoder.encode(totals), as: UTF8.self)
+        let pipelineTail = Data("],\"totals\":\(counts),\"elapsedMS\":{},\"ageFromPTS_MS\":{},\"hz\":{},\"archiveStatus\":\(tail)}".utf8)
+        let replayTail = Data("],\"diagnosticStatus\":\(tail)}".utf8)
+        var errors: [String] = []
+        do { try pipeline?.seal(pipelineTail, using: writeData) }
+        catch { errors.append("Pipeline: \(error)") }
+        do { try replay?.seal(replayTail, using: writeData) }
+        catch { errors.append("PoseReplay: \(error)") }
+        if !errors.isEmpty { throw archiveError(errors.joined(separator: "; ")) }
+    }
+
+    private func finalize(at host: Double) {
+        stateLock.lock()
+        let rejected = self.rejected
+        let failure = self.failure
         stateLock.unlock()
-        queue.async { [self] in
-            defer {
-                stateLock.lock()
-                closeCompleted = true
-                stateLock.unlock()
-            }
-            stateLock.lock()
-            let status = DiagnosticArchiveStatus(complete: failure == nil && rejected == 0,
-                writtenPipelineEvents: pipelineCount, writtenReplayEvents: replayCount,
-                rejectedEvents: rejected, error: failure, stoppedHostSeconds: host)
-            stateLock.unlock()
-            do {
-                let encoder = JSONEncoder()
-                let tail = String(decoding: try encoder.encode(status), as: UTF8.self)
-                let counts = String(decoding: try encoder.encode(totals), as: UTF8.self)
-                try pipeline?.write(contentsOf: Data("],\"totals\":\(counts),\"elapsedMS\":{},\"ageFromPTS_MS\":{},\"hz\":{},\"archiveStatus\":\(tail)}".utf8))
-                try replay?.write(contentsOf: Data("],\"diagnosticStatus\":\(tail)}".utf8))
-                try pipeline?.synchronize()
-                try replay?.synchronize()
-                try pipeline?.close()
-                try replay?.close()
-                stateLock.lock()
-                result = Result(pipelineURL: pipelineURL, replayURL: replayURL, status: status)
-                stateLock.unlock()
-            } catch { fail("close: \(error)") }
+
+        var status = archiveStatus(at: host, rejected: rejected, error: failure)
+        var closeError: String?
+        do {
+            try sealFiles(with: status)
+        } catch {
+            status = archiveStatus(at: host, rejected: rejected, error: "finalize: \(error.localizedDescription)")
+            do { try sealFiles(with: status) }
+            catch { closeError = error.localizedDescription }
         }
+        do { try pipeline?.handle.close() }
+        catch { closeError = closeError ?? "Pipeline close: \(error)" }
+        do { try replay?.handle.close() }
+        catch { closeError = closeError ?? "PoseReplay close: \(error)" }
+        pipeline = nil
+        replay = nil
+
+        stateLock.lock()
+        finalizationError = closeError
+        if closeError == nil {
+            result = Result(pipelineURL: pipelineURL, replayURL: replayURL, status: status)
+        }
+        closeCompleted = true
+        stateLock.unlock()
+    }
+
+    private func archiveError(_ message: String) -> NSError {
+        NSError(domain: "DiagnosticRecording", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
     }
 
     func finished() async throws -> Result {
         try await withCheckedThrowingContinuation { continuation in
+            stateLock.lock()
+            guard closing else {
+                let message = failure ?? "Recording has not been closed"
+                stateLock.unlock()
+                continuation.resume(throwing: archiveError(message))
+                return
+            }
             queue.async { [self] in
                 stateLock.lock()
                 let saved = result
-                let error = failure
+                let error = finalizationError
                 stateLock.unlock()
                 if let saved { continuation.resume(returning: saved) }
-                else { continuation.resume(throwing: NSError(domain: "DiagnosticRecording", code: 1,
-                    userInfo: [NSLocalizedDescriptionKey: error ?? "Recording has not been closed"])) }
+                else { continuation.resume(throwing: archiveError(error ?? "Recording could not be finalized")) }
             }
+            stateLock.unlock()
         }
     }
 }
