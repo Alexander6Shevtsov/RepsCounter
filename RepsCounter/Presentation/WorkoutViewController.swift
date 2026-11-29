@@ -320,16 +320,19 @@ final class WorkoutViewController: UIViewController, UIAdaptivePresentationContr
                     showPoseReplayMessage("В этой трассе нет полного потока координат до Live. Нужна новая запись эксперимента 54.")
                     return
                 }
-                let compared = try TimeBasedPoseProcessor.compare(trace.fullPoseSession())
+                let session = try trace.fullPoseSession()
+                let compared = try TimeBasedPoseProcessor.compare(session)
+                let completion = try PoseReplayRunner.replayWithStandingCompletion(session)
                 let scope = trace.archiveStatus?.complete == true
                     ? "Полный журнал REC. " : "Снимок кольца, вытеснено событий: \(trace.overwritten). "
-                showPoseReplayMessage(scope + "Один сохранённый поток: Legacy \(compared.legacy.count), Time-based \(compared.timed.count). Без ручной разметки это числа событий, не точность.")
+                showPoseReplayMessage(scope + "Один сохранённый поток: Legacy \(compared.legacy.count), Time-based \(compared.timed.count), восстановление стойки \(completion.count). Без ручной разметки это числа событий, не точность.")
                 return
             }
             let session = try JSONDecoder().decode(PoseReplaySession.self, from: data)
             let compared = try TimeBasedPoseProcessor.compare(session)
             let result = try PoseReplayBilateralRunner.replay(session, telemetry: PipelineTelemetry.active)
             let adaptive = try PoseReplayAdaptiveDepthAudit.replay(session)
+            let completion = try PoseReplayRunner.replayWithStandingCompletion(session)
             let graceful = try PoseReplayAdaptiveDepthAudit.replayWithGrace(session)
             let asymmetric = try PoseReplayAsymmetricDepthAudit.replay(session)
             let recovery = try PoseReplayOcclusionRecovery.replay(session)
@@ -343,6 +346,7 @@ final class WorkoutViewController: UIViewController, UIAdaptivePresentationContr
             Убрано дублей: \(result.mergedDuplicateEvents)
             Адаптивный 2D (тень): \(adaptive.countedAtSeconds.count)
             Доп. кадров глубины: \(adaptive.assistedDepthFrames)
+            Восстановление стойки (тень): \(completion.count)
             Grace 2D (тень): \(graceful.countedAtSeconds.count)
             Удержано кадров ноги: \(graceful.heldLegFrames)
             Асимметрия 2D (тень): \(asymmetric.countedAtSeconds.count)

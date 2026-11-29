@@ -8,11 +8,13 @@
 
 /* Begin PBXBuildFile section */
 		ABCD00000000000000000012 /* PoseReplay.swift in Sources */ = {isa = PBXBuildFile; fileRef = ABCD00000000000000000011 /* PoseReplay.swift */; };
+		A06000000000000000000012 /* StandingCompletionRecovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = A06000000000000000000011 /* StandingCompletionRecovery.swift */; };
 		ABCD00000000000000000072 /* PoseReplayOcclusionRecovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = ABCD00000000000000000071 /* PoseReplayOcclusionRecovery.swift */; };
 		ABCD00000000000000000076 /* BilateralCycleEvidence.swift in Sources */ = {isa = PBXBuildFile; fileRef = ABCD00000000000000000075 /* BilateralCycleEvidence.swift */; };
 		ABCD0000000000000000007C /* PoseReplaySquatCycle.swift in Sources */ = {isa = PBXBuildFile; fileRef = ABCD0000000000000000007B /* PoseReplaySquatCycle.swift */; };
 		ABCD00000000000000000078 /* PipelineTelemetry.swift in Sources */ = {isa = PBXBuildFile; fileRef = ABCD00000000000000000077 /* PipelineTelemetry.swift */; };
 		ABCD00000000000000000014 /* PoseReplayTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = ABCD00000000000000000013 /* PoseReplayTests.swift */; };
+		A06000000000000000000014 /* StandingCompletionRecoveryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A06000000000000000000013 /* StandingCompletionRecoveryTests.swift */; };
 		ABCD00000000000000000074 /* PoseReplayOcclusionRecoveryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = ABCD00000000000000000073 /* PoseReplayOcclusionRecoveryTests.swift */; };
 		ABCD0000000000000000007A /* PipelineTelemetryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = ABCD00000000000000000079 /* PipelineTelemetryTests.swift */; };
 		ABCD0000000000000000007E /* PoseReplaySquatCycleTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = ABCD0000000000000000007D /* PoseReplaySquatCycleTests.swift */; };
@@ -69,11 +71,13 @@
 
 /* Begin PBXFileReference section */
 		ABCD00000000000000000011 /* PoseReplay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PoseReplay.swift; sourceTree = "<group>"; };
+		A06000000000000000000011 /* StandingCompletionRecovery.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StandingCompletionRecovery.swift; sourceTree = "<group>"; };
 		ABCD00000000000000000071 /* PoseReplayOcclusionRecovery.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PoseReplayOcclusionRecovery.swift; sourceTree = "<group>"; };
 		ABCD00000000000000000075 /* BilateralCycleEvidence.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BilateralCycleEvidence.swift; sourceTree = "<group>"; };
 		ABCD0000000000000000007B /* PoseReplaySquatCycle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PoseReplaySquatCycle.swift; sourceTree = "<group>"; };
 		ABCD00000000000000000077 /* PipelineTelemetry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PipelineTelemetry.swift; sourceTree = "<group>"; };
 		ABCD00000000000000000013 /* PoseReplayTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PoseReplayTests.swift; sourceTree = "<group>"; };
+		A06000000000000000000013 /* StandingCompletionRecoveryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StandingCompletionRecoveryTests.swift; sourceTree = "<group>"; };
 		ABCD00000000000000000073 /* PoseReplayOcclusionRecoveryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PoseReplayOcclusionRecoveryTests.swift; sourceTree = "<group>"; };
 		ABCD00000000000000000079 /* PipelineTelemetryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PipelineTelemetryTests.swift; sourceTree = "<group>"; };
 		ABCD0000000000000000007D /* PoseReplaySquatCycleTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PoseReplaySquatCycleTests.swift; sourceTree = "<group>"; };
@@ -157,6 +161,7 @@
 				9FB0C521967141EC88880471 /* CameraPosition.swift */,
 				2BBC466B1B168F85AB8B5F30 /* BodyPose.swift */,
 				ABCD00000000000000000011 /* PoseReplay.swift */,
+				A06000000000000000000011 /* StandingCompletionRecovery.swift */,
 				ABCD00000000000000000071 /* PoseReplayOcclusionRecovery.swift */,
 				ABCD00000000000000000075 /* BilateralCycleEvidence.swift */,
 				ABCD0000000000000000007B /* PoseReplaySquatCycle.swift */,
@@ -228,6 +233,7 @@
 				6A064275C5674B5AA4151381 /* SquatDiagnosticsTests.swift */,
 				1E95EE8FFAA44C00808E9868 /* PoseAnalyzerTests.swift */,
 				ABCD00000000000000000013 /* PoseReplayTests.swift */,
+				A06000000000000000000013 /* StandingCompletionRecoveryTests.swift */,
 				ABCD00000000000000000073 /* PoseReplayOcclusionRecoveryTests.swift */,
 				ABCD00000000000000000079 /* PipelineTelemetryTests.swift */,
 				ABCD0000000000000000007D /* PoseReplaySquatCycleTests.swift */,
@@ -388,6 +394,7 @@
 				F24966A18EBE0D245097C4D1 /* JointAngleCalculator.swift in Sources */,
 				E211AA1A93D61AD6A9173309 /* PoseAnalyzer.swift in Sources */,
 				ABCD00000000000000000012 /* PoseReplay.swift in Sources */,
+				A06000000000000000000012 /* StandingCompletionRecovery.swift in Sources */,
 				ABCD00000000000000000072 /* PoseReplayOcclusionRecovery.swift in Sources */,
 				ABCD00000000000000000076 /* BilateralCycleEvidence.swift in Sources */,
 				ABCD0000000000000000007C /* PoseReplaySquatCycle.swift in Sources */,
@@ -415,6 +422,7 @@
 				24F4904B022A49BA9C044BA5 /* SquatDiagnosticsTests.swift in Sources */,
 				93A05246BDF641B6BDF1EB94 /* PoseAnalyzerTests.swift in Sources */,
 				ABCD00000000000000000014 /* PoseReplayTests.swift in Sources */,
+				A06000000000000000000014 /* StandingCompletionRecoveryTests.swift in Sources */,
 				ABCD00000000000000000074 /* PoseReplayOcclusionRecoveryTests.swift in Sources */,
 				ABCD0000000000000000007A /* PipelineTelemetryTests.swift in Sources */,
 				ABCD0000000000000000007E /* PoseReplaySquatCycleTests.swift in Sources */,

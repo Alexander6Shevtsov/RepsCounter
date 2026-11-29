@@ -228,6 +228,16 @@ struct PoseReplayRecorder {
 
 enum PoseReplayRunner {
     static func replay(_ session: PoseReplaySession, telemetry: PipelineTelemetry? = nil) throws -> PoseReplayResult {
+        try replay(session, telemetry: telemetry, completion: nil)
+    }
+
+    static func replayWithStandingCompletion(_ session: PoseReplaySession) throws -> [TimeInterval] {
+        try replay(session, telemetry: nil, completion: StandingCompletionRecovery()).countedAtSeconds
+    }
+
+    private static func replay(
+        _ session: PoseReplaySession, telemetry: PipelineTelemetry?, completion: StandingCompletionRecovery?
+    ) throws -> PoseReplayResult {
         try validate(session)
         let analyzer = PoseAnalyzer(
             replayLeg: session.initialState?.selectedLeg,
@@ -249,6 +259,7 @@ enum PoseReplayRunner {
         for event in session.events {
             if event.kind == .reset {
                 telemetry?.record(.reset, reason: "replayReset", replayControlSeconds: event.seconds)
+                completion?.reset()
                 analyzer.reset()
                 counter.resetMovement()
                 lastValidTimestamp = nil
@@ -258,6 +269,7 @@ enum PoseReplayRunner {
                                          captureHostSeconds: nil, stage: .replayInput, replaySeconds: event.seconds)
             if session.schemaVersion == 1, let lastValidTimestamp, event.seconds - lastValidTimestamp > 0.25 {
                 trace?.mark(.reset, reason: "observationGap")
+                completion?.reset()
                 analyzer.reset()
                 counter.resetMovement()
             }
@@ -281,11 +293,13 @@ enum PoseReplayRunner {
             trace?.end(fsmSpan, .decision, decision: .init(previousLeg: previousLeg, phaseBeforeAnalysis: previousPhase,
                                                            before: phaseAtFSMEntry, analysis: analysis,
                                                            counter: counter, counted: counted))
-            if counted {
+            let recovered = completion?.observe(event, analysis: analysis, counter: counter, previousPhase: previousPhase) ?? false
+            if counted || recovered {
                 countedAtSeconds.append(event.seconds)
             }
             lastValidTimestamp = analysis.smoothedAngle == nil ? nil : event.seconds
 
+            if completion != nil { continue }
             let verticalDistance = signedVerticalDistance(
                 pose: pose,
                 selectedLeg: analysis.selectedLeg
@@ -802,13 +816,13 @@ struct PoseReplayAdaptiveDepthResult {
     let heldLegFrames: Int
 }
 
-private final class PoseReplayGraceAnalyzer {
+final class PoseReplayGraceAnalyzer {
     private let analyzer = PoseAnalyzer()
     private var selectedLeg: BodyLeg?
     private var lastReliableTimestamp: TimeInterval?
     private(set) var heldFrames = 0
 
-    private let maximumTransientLoss: TimeInterval = 0.23
+    static let maximumTransientLoss: TimeInterval = 0.23
 
     func analyze(
         _ pose: BodyPose?,
@@ -820,7 +834,7 @@ private final class PoseReplayGraceAnalyzer {
                 ? probe.leftMeasurement : probe.rightMeasurement
             if !measurement.isReliable {
                 if let lastReliableTimestamp,
-                   timestamp - lastReliableTimestamp <= maximumTransientLoss {
+                   timestamp - lastReliableTimestamp <= Self.maximumTransientLoss {
                     heldFrames += 1
                     return (nil, false)
                 }
