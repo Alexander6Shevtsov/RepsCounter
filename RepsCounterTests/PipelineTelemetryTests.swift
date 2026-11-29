@@ -57,6 +57,182 @@ final class PipelineTelemetryTests: XCTestCase {
         XCTAssertThrowsError(try trace.fullPoseSession())
     }
 
+    func testArchiveDefaultLimitIncludesTheWriteInProgressAndStopDoesNotWait() async throws {
+        let startedWrite = expectation(description: "first write is running")
+        let callsReturned = expectation(description: "enqueue and STOP returned while writer was blocked")
+        let gate = DispatchSemaphore(value: 0)
+        let archive = DiagnosticRecordingArchive(metadata: archiveMetadata(), initialState: nil,
+            directory: FileManager.default.temporaryDirectory, writeData: { handle, data in
+                if String(decoding: data, as: UTF8.self).first == "{" {
+                    startedWrite.fulfill()
+                    guard gate.wait(timeout: .now() + 10) == .success else { throw CocoaError(.fileWriteUnknown) }
+                }
+                try handle.write(contentsOf: data)
+            })
+        defer { gate.signal() }
+        XCTAssertTrue(archive.appendReplay(.init(seconds: 0, kind: .pose, pose: nil)))
+        await fulfillment(of: [startedWrite], timeout: 5)
+        DispatchQueue.main.async {
+            for index in 1..<256 {
+                XCTAssertTrue(archive.appendReplay(.init(seconds: Double(index), kind: .pose, pose: nil)))
+            }
+            XCTAssertFalse(archive.appendReplay(.init(seconds: 256, kind: .pose, pose: nil)))
+            archive.close(at: 101)
+            XCTAssertFalse(archive.isClosed)
+            XCTAssertFalse(archive.appendReplay(.init(seconds: 257, kind: .pose, pose: nil)))
+            callsReturned.fulfill()
+        }
+        await fulfillment(of: [callsReturned], timeout: 5)
+        gate.signal()
+        let saved = try await archive.finished()
+        XCTAssertFalse(saved.status.complete)
+        XCTAssertEqual(saved.status.rejectedEvents, 1)
+        XCTAssertEqual(saved.status.writtenReplayEvents, 256)
+        let replay = try JSONDecoder().decode(PoseReplaySession.self, from: Data(contentsOf: saved.replayURL))
+        XCTAssertEqual(replay.events.map(\.seconds), (0..<256).map(Double.init))
+    }
+
+    func testArchiveConcurrentEnqueueAndStopWriteEveryAcceptedEvent() async throws {
+        for _ in 0..<16 {
+            let queue = DispatchQueue(label: "test.archive.stop-race")
+            queue.suspend()
+            let archive = DiagnosticRecordingArchive(metadata: archiveMetadata(), initialState: nil,
+                directory: FileManager.default.temporaryDirectory, queue: queue)
+            XCTAssertTrue(archive.appendReplay(.init(seconds: 0, kind: .pose, pose: nil)))
+            let accepted = ArchiveAdmissions()
+            DispatchQueue.concurrentPerform(iterations: 129) { index in
+                if index == 64 {
+                    archive.close(at: 101)
+                } else if archive.appendReplay(.init(seconds: Double(index + 1), kind: .pose, pose: nil)) {
+                    accepted.insert(index + 1)
+                }
+            }
+            archive.close(at: 102)
+            queue.resume()
+            let saved = try await archive.finished()
+            let again = try await archive.finished()
+            XCTAssertTrue(archive.isClosed)
+            XCTAssertTrue(saved.status.complete)
+            XCTAssertEqual(saved.status.rejectedEvents, 0)
+            XCTAssertEqual(saved.status.stoppedHostSeconds, 101)
+            XCTAssertEqual(again.status.stoppedHostSeconds, 101)
+            let replay = try JSONDecoder().decode(PoseReplaySession.self, from: Data(contentsOf: saved.replayURL))
+            XCTAssertEqual(replay.events.first?.seconds, 0)
+            XCTAssertEqual(saved.status.writtenReplayEvents, accepted.values.count + 1)
+            XCTAssertEqual(replay.events.count, saved.status.writtenReplayEvents)
+            XCTAssertEqual(Set(replay.events.dropFirst().map { Int($0.seconds) }), accepted.values)
+            try FileManager.default.removeItem(at: saved.pipelineURL)
+            try FileManager.default.removeItem(at: saved.replayURL)
+        }
+    }
+
+    func testPipelineStopKeepsOneFinalMarkerAndContiguousSequenceUnderLoad() async throws {
+        let recorder = PipelineTelemetry(capacity: 160)
+        let metadata = try XCTUnwrap(recorder.beginRecording(at: 10, initialState: nil))
+        let archive = try XCTUnwrap(recorder.lastRecordingArchive)
+        DispatchQueue.concurrentPerform(iterations: 129) { index in
+            if index == 64 {
+                recorder.endRecording()
+            } else {
+                _ = recorder.frame(generation: 1, camera: "front",
+                    pts: .init(value: Int64(index), timescale: 30, epoch: 0, flags: 1), captureHostSeconds: nil)
+            }
+        }
+        recorder.endRecording()
+        let saved = try await archive.finished()
+        XCTAssertTrue(saved.status.complete)
+        let trace = try JSONDecoder().decode(PipelineTelemetry.Snapshot.self, from: Data(contentsOf: saved.pipelineURL))
+        let expected = recorder.snapshot().events.filter { $0.recordingID == metadata.recordingID }
+        XCTAssertEqual(trace.traceVersion, 4)
+        XCTAssertEqual(trace.traceID, metadata.traceID)
+        XCTAssertEqual(trace.events.first?.stage, .recordingStart)
+        XCTAssertEqual(trace.events.last?.stage, .recordingStop)
+        XCTAssertEqual(trace.events.filter { $0.stage == .recordingStop }.count, 1)
+        XCTAssertEqual(trace.events.map(\.sequence), expected.map(\.sequence))
+        XCTAssertEqual(trace.events.map(\.sequence), (0..<expected.count).map(UInt64.init))
+        XCTAssertEqual(trace.events.compactMap { $0.frame?.id }, expected.compactMap { $0.frame?.id })
+        XCTAssertEqual(trace.events.compactMap { $0.frame?.pts?.value }, expected.compactMap { $0.frame?.pts?.value })
+    }
+
+    func testArchiveRepairsPartialEventWriteAndDrainsAcceptedWork() async throws {
+        let queue = DispatchQueue(label: "test.archive.partial-event")
+        queue.suspend()
+        let archive = DiagnosticRecordingArchive(metadata: archiveMetadata(), initialState: nil,
+            directory: FileManager.default.temporaryDirectory, queue: queue, writeData: { handle, data in
+                if String(decoding: data, as: UTF8.self).contains("partial-event") {
+                    try handle.write(contentsOf: Data(data.prefix(9)))
+                    throw CocoaError(.fileWriteOutOfSpace)
+                }
+                try handle.write(contentsOf: data)
+            })
+        XCTAssertTrue(archive.appendReplay(.init(seconds: 0, kind: .pose, pose: nil)))
+        let pose = PoseReplayPose(aspectRatio: 1, rotationAngle: 0, points: [])
+        archive.append(.init(sequence: 0, hostSeconds: 100, stage: .replayRecorded, frame: nil,
+            elapsedMS: nil, ageFromPTS_MS: nil, reason: "partial-event", decision: nil, replayControlSeconds: 1))
+        XCTAssertTrue(archive.appendReplay(.init(seconds: 1, kind: .pose, pose: pose)))
+        archive.append(.init(sequence: 1, hostSeconds: 100, stage: .recordingStop, frame: nil,
+            elapsedMS: nil, ageFromPTS_MS: nil, reason: nil, decision: nil, replayControlSeconds: nil))
+        archive.close(at: 101)
+        queue.resume()
+        let saved = try await archive.finished()
+        let trace = try JSONDecoder().decode(PipelineTelemetry.Snapshot.self, from: Data(contentsOf: saved.pipelineURL))
+        let replay = try JSONDecoder().decode(PoseReplaySession.self, from: Data(contentsOf: saved.replayURL))
+        XCTAssertFalse(saved.status.complete)
+        XCTAssertTrue(saved.status.error?.hasPrefix("write:") == true)
+        XCTAssertEqual(trace.archiveStatus?.complete, false)
+        XCTAssertEqual(replay.diagnosticStatus?.complete, false)
+        XCTAssertEqual(trace.events.map(\.sequence), [1])
+        XCTAssertEqual(replay.events.map(\.seconds), [0, 1])
+        XCTAssertEqual(saved.status.writtenPipelineEvents, 1)
+        XCTAssertEqual(saved.status.writtenReplayEvents, 2)
+        XCTAssertEqual(saved.status.rejectedEvents, 0)
+    }
+
+    func testArchiveFooterFailureMarksBothFilesIncomplete() async throws {
+        let archive = DiagnosticRecordingArchive(metadata: archiveMetadata(), initialState: nil,
+            directory: FileManager.default.temporaryDirectory, writeData: { handle, data in
+                let footer = String(decoding: data, as: UTF8.self)
+                if footer.contains("diagnosticStatus"), footer.contains("\"complete\":true") {
+                    try handle.write(contentsOf: Data(data.prefix(14)))
+                    throw CocoaError(.fileWriteOutOfSpace)
+                }
+                try handle.write(contentsOf: data)
+            })
+        XCTAssertTrue(archive.appendReplay(.init(seconds: 0, kind: .pose, pose: nil)))
+        archive.close(at: 101)
+        let saved = try await archive.finished()
+        let trace = try JSONDecoder().decode(PipelineTelemetry.Snapshot.self, from: Data(contentsOf: saved.pipelineURL))
+        let replay = try JSONDecoder().decode(PoseReplaySession.self, from: Data(contentsOf: saved.replayURL))
+        XCTAssertTrue(archive.isClosed)
+        XCTAssertFalse(saved.status.complete)
+        XCTAssertEqual(trace.archiveStatus?.error, saved.status.error)
+        XCTAssertEqual(replay.diagnosticStatus?.error, saved.status.error)
+        XCTAssertEqual(trace.archiveStatus?.complete, false)
+        XCTAssertEqual(replay.diagnosticStatus?.complete, false)
+        XCTAssertEqual(replay.events.map(\.seconds), [0])
+    }
+
+    func testArchivePersistentFooterFailureClosesAndRefusesExport() async throws {
+        let archive = DiagnosticRecordingArchive(metadata: archiveMetadata(), initialState: nil,
+            directory: FileManager.default.temporaryDirectory, writeData: { handle, data in
+                if String(decoding: data, as: UTF8.self).contains("diagnosticStatus") {
+                    throw CocoaError(.fileWriteOutOfSpace)
+                }
+                try handle.write(contentsOf: data)
+            })
+        XCTAssertTrue(archive.appendReplay(.init(seconds: 0, kind: .pose, pose: nil)))
+        archive.close(at: 101)
+        for _ in 0..<2 {
+            do {
+                _ = try await archive.finished()
+                XCTFail("Export must fail when the archive cannot be sealed")
+            } catch {
+                XCTAssertTrue(error.localizedDescription.contains("PoseReplay"))
+            }
+        }
+        XCTAssertTrue(archive.isClosed)
+    }
+
     func testArchiveWritesBeyondLegacyPreviewLimit() async throws {
         let archive = DiagnosticRecordingArchive(metadata: archiveMetadata(), initialState: nil,
             pendingLimit: 2048, directory: FileManager.default.temporaryDirectory)
@@ -547,6 +723,23 @@ final class PipelineTelemetryTests: XCTestCase {
         XCTAssertTrue(replayTrace.snapshot().ageFromPTS_MS.isEmpty)
         quiet.finish()
         observed.finish()
+    }
+}
+
+private final class ArchiveAdmissions: @unchecked Sendable {
+    private let lock = NSLock()
+    private var admitted: Set<Int> = []
+
+    func insert(_ value: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        admitted.insert(value)
+    }
+
+    var values: Set<Int> {
+        lock.lock()
+        defer { lock.unlock() }
+        return admitted
     }
 }
 
