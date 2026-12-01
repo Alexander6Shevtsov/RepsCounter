@@ -235,8 +235,16 @@ enum PoseReplayRunner {
         try replay(session, telemetry: nil, completion: StandingCompletionRecovery()).countedAtSeconds
     }
 
+    static func replayWithShortPoseDropout(
+        _ session: PoseReplaySession, onDecision: ((PoseReplayEvent, ShortPoseDropoutRecovery.Decision) -> Void)? = nil
+    ) throws -> [TimeInterval] {
+        try replay(session, telemetry: nil, completion: StandingCompletionRecovery(),
+                   dropout: ShortPoseDropoutRecovery(onDecision: onDecision)).countedAtSeconds
+    }
+
     private static func replay(
-        _ session: PoseReplaySession, telemetry: PipelineTelemetry?, completion: StandingCompletionRecovery?
+        _ session: PoseReplaySession, telemetry: PipelineTelemetry?, completion: StandingCompletionRecovery?,
+        dropout: ShortPoseDropoutRecovery? = nil
     ) throws -> PoseReplayResult {
         try validate(session)
         let analyzer = PoseAnalyzer(
@@ -259,6 +267,7 @@ enum PoseReplayRunner {
         for event in session.events {
             if event.kind == .reset {
                 telemetry?.record(.reset, reason: "replayReset", replayControlSeconds: event.seconds)
+                dropout?.reset()
                 completion?.reset()
                 analyzer.reset()
                 counter.resetMovement()
@@ -269,6 +278,7 @@ enum PoseReplayRunner {
                                          captureHostSeconds: nil, stage: .replayInput, replaySeconds: event.seconds)
             if session.schemaVersion == 1, let lastValidTimestamp, event.seconds - lastValidTimestamp > 0.25 {
                 trace?.mark(.reset, reason: "observationGap")
+                dropout?.reset()
                 completion?.reset()
                 analyzer.reset()
                 counter.resetMovement()
@@ -294,7 +304,8 @@ enum PoseReplayRunner {
                                                            before: phaseAtFSMEntry, analysis: analysis,
                                                            counter: counter, counted: counted))
             let recovered = completion?.observe(event, analysis: analysis, counter: counter, previousPhase: previousPhase) ?? false
-            if counted || recovered {
+            let supplemental = dropout?.observe(event, analysis: analysis, counter: counter, controlCounted: counted || recovered) ?? false
+            if counted || recovered || supplemental {
                 countedAtSeconds.append(event.seconds)
             }
             lastValidTimestamp = analysis.smoothedAngle == nil ? nil : event.seconds

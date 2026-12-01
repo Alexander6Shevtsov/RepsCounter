@@ -323,9 +323,10 @@ final class WorkoutViewController: UIViewController, UIAdaptivePresentationContr
                 let session = try trace.fullPoseSession()
                 let compared = try TimeBasedPoseProcessor.compare(session)
                 let completion = try PoseReplayRunner.replayWithStandingCompletion(session)
+                let dropoutSummary = try shortDropoutSummary(session)
                 let scope = trace.archiveStatus?.complete == true
                     ? "Полный журнал REC. " : "Снимок кольца, вытеснено событий: \(trace.overwritten). "
-                showPoseReplayMessage(scope + "Один сохранённый поток: Legacy \(compared.legacy.count), Time-based \(compared.timed.count), восстановление стойки \(completion.count). Без ручной разметки это числа событий, не точность.")
+                showPoseReplayMessage(scope + "Один сохранённый поток: Legacy \(compared.legacy.count), Time-based \(compared.timed.count), восстановление стойки \(completion.count), \(dropoutSummary). Без ручной разметки это числа событий, не точность.")
                 return
             }
             let session = try JSONDecoder().decode(PoseReplaySession.self, from: data)
@@ -333,6 +334,7 @@ final class WorkoutViewController: UIViewController, UIAdaptivePresentationContr
             let result = try PoseReplayBilateralRunner.replay(session, telemetry: PipelineTelemetry.active)
             let adaptive = try PoseReplayAdaptiveDepthAudit.replay(session)
             let completion = try PoseReplayRunner.replayWithStandingCompletion(session)
+            let dropoutSummary = try shortDropoutSummary(session)
             let graceful = try PoseReplayAdaptiveDepthAudit.replayWithGrace(session)
             let asymmetric = try PoseReplayAsymmetricDepthAudit.replay(session)
             let recovery = try PoseReplayOcclusionRecovery.replay(session)
@@ -347,6 +349,7 @@ final class WorkoutViewController: UIViewController, UIAdaptivePresentationContr
             Адаптивный 2D (тень): \(adaptive.countedAtSeconds.count)
             Доп. кадров глубины: \(adaptive.assistedDepthFrames)
             Восстановление стойки (тень): \(completion.count)
+            \(dropoutSummary)
             Grace 2D (тень): \(graceful.countedAtSeconds.count)
             Удержано кадров ноги: \(graceful.heldLegFrames)
             Асимметрия 2D (тень): \(asymmetric.countedAtSeconds.count)
@@ -423,6 +426,19 @@ final class WorkoutViewController: UIViewController, UIAdaptivePresentationContr
         } catch {
             showPoseReplayMessage("Не удалось прочитать Replay JSON: \(error.localizedDescription)")
         }
+    }
+
+    private func shortDropoutSummary(_ session: PoseReplaySession) throws -> String {
+        var beforeDepth = 0
+        var afterDepth = 0
+        let counts = try PoseReplayRunner.replayWithShortPoseDropout(session) { _, decision in
+            switch decision {
+            case .holdingBeforeDepth: beforeDepth += 1
+            case .holdingAfterDepth: afterDepth += 1
+            default: break
+            }
+        }
+        return "№61 · повторений \(counts.count), кадров ожидания до глубины \(beforeDepth), после \(afterDepth)"
     }
 
     private func sharePoseReplay(_ data: Data) throws {
